@@ -188,9 +188,9 @@ def add_submitty_users(users):
             # NOTE: Assuming AUTHENTICATION_METHOD == 'DatabaseAuthentication':
             update = {
                 'user_id': user,
-                'user_firstname': properties['firstname'],
-                'user_preferred_firstname': properties['firstname'],
-                'user_lastname': properties['lastname'],
+                'user_givenname': properties['firstname'],
+                'user_preferred_givenname': properties['firstname'],
+                'user_familyname': properties['lastname'],
                 'user_email': properties['email'],
                 'user_password': adduser.get_php_db_password(properties['password']),
             }
@@ -213,16 +213,16 @@ def add_submitty_instructor_course(course, instructor, semester):
         raise RuntimeError(f"Something has gone wrong adding {instructor} for {course}:\n {run.stderr.decode()}")
     logging.info(f"👨‍🏫➡📚✅ {instructor} added to {semester:02d}:{course}.")
 
-def add_submitty_TA_course(course, ta, semester):
+def add_submitty_TA_course(course, ta, term):
     engine, connection = adduser.connect_db()
-    semester = f"{semester}"
+    term = f"{term}"
 
     metadata = adduser.MetaData(bind=engine)
     users_table = adduser.Table('users', metadata, autoload=True)
     select = users_table.select().where(users_table.c.user_id == adduser.bindparam('user_id'))
     user = connection.execute(select, user_id=ta).fetchone()
     if user is None:
-        logging.warning(f"👨‍🏫❌📚 {ta} couldn't be added to {semester}:{course} because it doesn't exist.")
+        logging.warning(f"👨‍🏫❌📚 {ta} couldn't be added to {term}:{course} because it doesn't exist.")
         return False
 
     courses_table = adduser.Table('courses', metadata, autoload=True)
@@ -230,36 +230,36 @@ def add_submitty_TA_course(course, ta, semester):
     if registration_section and not registration_section.isdigit():
         registration_section = None
     select = courses_table.select().where(and_(
-        courses_table.c.semester == adduser.bindparam('semester'),
+        courses_table.c.term == adduser.bindparam('term'),
         courses_table.c.course == adduser.bindparam('course')
     ))
-    row = connection.execute(select, semester=semester, course=course).fetchone()
+    row = connection.execute(select, term=term, course=course).fetchone()
     # course does not exist, so just skip this argument
     if row is None:
-        logging.warning(f"❌📚 {semester}:{course} doesn't exist.")
+        logging.warning(f"❌📚 {term}:{course} doesn't exist.")
         return False
 
     courses_u_table = adduser.Table('courses_users', metadata, autoload=True)
     select = courses_u_table.select().where(and_(
         and_(
-            courses_u_table.c.semester == adduser.bindparam('semester'),
+            courses_u_table.c.term == adduser.bindparam('term'),
             courses_u_table.c.course == adduser.bindparam('course')
         ),
         courses_u_table.c.user_id == adduser.bindparam('user_id')
     ))
     row = connection.execute(
         select,
-        semester=semester,
+        term=term,
         course=course,
         user_id=ta
     ).fetchone()
-    # does this user have a row in courses_users for this semester and course?
+    # does this user have a row in courses_users for this term and course?
     if row is None:
         query = courses_u_table.insert()
         connection.execute(
             query,
             user_id=ta,
-            semester=semester,
+            term=term,
             course=course,
             user_group=2,
             registration_section=registration_section,  #  NOTE: This set everyone in the first section
@@ -274,7 +274,7 @@ def add_submitty_TA_course(course, ta, semester):
             registration_section=registration_section,  #  NOTE: This set everyone in the first section
         )
 
-    logging.info(f"👨‍🏫➡📚✅ {ta} added to {semester}:{course}.")
+    logging.info(f"👨‍🏫➡📚✅ {ta} added to {term}:{course}.")
 
 
 
@@ -294,7 +294,7 @@ def create_symlinks_instructor(course, semester, instructor):
         logging.info(f"👨‍🏫➡📚🗃☑ {instructor} had already the directory {user_path}.")
 
 def restart_php():
-    cmd = "service php7.4-fpm restart"
+    cmd = "service php8.1-fpm restart"
     run = subprocess.run(shlex.split(cmd), capture_output=True)
     if run.returncode != 0:
         logging.warning(f"PHP not restarted\n {run.stderr.decode()}")
