@@ -39,7 +39,7 @@ def remove_ta_internal_comments(list_comments):
     '''
     Removes TA's internal comments, coded as `%% internal %%`
     '''
-    return list(filter(lambda x: x, [re.sub('^-\s*', '', re.sub('%%.+?%%', '', comment).strip()) for comment in list_comments]))
+    return list(filter(lambda x: x, [re.sub(r'^-\s*', '', re.sub('%%.+?%%', '', comment).strip()) for comment in list_comments]))
 
 def texify_comments(list_comments):
     return mdcomment2tex("\n".join(["- " + com for com in remove_ta_internal_comments(list_comments)]))
@@ -57,6 +57,7 @@ class Question:
         self.auto = input_dict.get('auto', 0)
         self.auto_factor = input_dict.get('auto_factor', 1)
         self.manual_factor = input_dict.get('manual_factor', 1)
+        self.given = input_dict.get('given', False)
         self._comments = []
         self._points_auto = 0
         self._points_manual = 0
@@ -75,11 +76,12 @@ class Question:
 
     @property
     def total_manual(self):
-        return (self._points_manual * self.manual_factor) * self._conversion
+        points = (self._points_manual * self.manual_factor) * self._conversion
+        return points
 
     @property
     def total(self):
-        if self.marks == 0:
+        if self.total_manual <= 0:
             return self.total_manual #  returns penalties that can be < 0
         return max(0, min(self.total_auto + self.total_manual, self.marks))
 
@@ -128,6 +130,8 @@ class Assignment:
     def __calculate_weight(self):
         if self.meta['will_weight']:
             section_practice = self.Sections["practices"].total
+            if 'Penalty' in self.Sections.keys():
+                section_practice += self.Sections["Penalty"].total
             if section_practice <= 20:
                 weight = 0.4
             elif section_practice >= 82.5:
@@ -150,7 +154,7 @@ class Assignment:
         assert len(penalty) == 2, f"The penalties has to contain two elements, the penalty and its reason"
         penalty_section = {'title': "Deductions",
                            "description": "Deductions applied to submission",
-                           "Question": {"title": "Reason", "marks": 0, "manual": 1}}
+                           "Question": {"title": "Penalty", "marks": 0, "manual": 1}}
         self.Sections['Penalty'] = Section(penalty_section)
         q = self.Sections['Penalty'].Questions[1]
         q._conversion = 1
@@ -209,7 +213,7 @@ class Assignment:
 
         if self.meta['will_weight']:
             self.__calculate_weight()
-            self.meta['no_practice'] = sum(section.total for section in self.Sections.values() if section.title != "Practices") 
+            self.meta['no_practice'] = sum(section.total for section in self.Sections.values() if section.title not in ("Practices", "Deductions"))
             sects = self.meta['no_practice'] * self.meta['weight']
         else:
             sects = sum(section.total for section in self.Sections.values())
@@ -254,6 +258,20 @@ class Assignment:
                                           ))
 
 
+    def summary(self, output_prefix='./'):
+        """
+        """
+        header = ["id", "total"]
+        marks = [self.meta['student'],round(self.total, 2)]
+
+        for section in self.Sections.values():
+            header += [f"*{section.title}"]
+            marks += [section.total]
+            for question in section.Questions.values():
+                header += [question.title]
+                marks += [question.total]
+
+        return header, marks
 
 class Manual_grad:
     def __init__(self, json_file, assignment_type=None, assignment_id=None):
@@ -280,11 +298,11 @@ class Manual_grad:
         self.manual_score = assignment.get("tagrading_score", 0)
 
         self.components = {x["title"]: {'score': x["score"],
-                                        'default': x['default_score'],
+                                        'default': x.get('default_score', 0),
                                         'comments': [y["note"] for y in x["marks"]],
                                         'add_points': sum([y["points"] for y in x["marks"]]),
-                                        'lower_clamp': x['lower_clamp'],
-                                        'upper_clamp': x['upper_clamp'],
+                                        'lower_clamp': x.get('lower_clamp', 0),
+                                        'upper_clamp': x.get('upper_clamp', 100),
                                         } for x in assignment["components"]
                            }
         self.missing_sections = [x['title'] for x in assignment["components"] if len(x['marks']) == 0]
@@ -315,8 +333,12 @@ class Auto_grad:
     def __init__(self, json_file):
         with open(json_file) as fjson:
             auto_results = json.load(fjson)
-        self.auto_score = auto_results["automatic_grading_total"]
-        self.components = {x["test_name"].replace("  ", " "): x['points_awarded'] for x in auto_results["testcases"]}
+        self.auto_score = auto_results.get("automatic_grading_total", 0)
+        if not auto_results.get("testcases"):
+            # Case for when submitty it hasn't been used and we don't have automated test files
+            self.components = {'empty': 0}
+        else:
+            self.components = {x["test_name"].replace("  ", " "): x['points_awarded'] for x in auto_results["testcases"]}
         self.__check_auto_score()
 
     def __check_auto_score(self):
@@ -368,7 +390,8 @@ def generate_marks_students(results_path, yamlconfig, outdir='./', penalties=Non
             penalties_dict[str(row.name)] = (row['points'], row['reason'])
 
     grades = {}
-    for i,student_id in enumerate(results_path.iterdir()):
+    all_marks = []
+    for i,student_id in enumerate(sorted(results_path.iterdir())):
         student = student_id.name
         print(student)
         # skip if one of the directories is the output directory, or the directory doesn't contain automated marks
@@ -380,41 +403,67 @@ def generate_marks_students(results_path, yamlconfig, outdir='./', penalties=Non
             std_assignment.load_results(student_id / f'{student}_automated.json',
                                         student_id / f'{student}_manual.json',
                                         penalty=penalty)
-            grades[student] = round(std_assignment.total, 2)
+            # breakpoint()
+            std_assignment.total # just calling it because the first doesn't seem to get the weight key, but the following do.
+            if 'weight' in std_assignment.meta:
+                grades[student] = {
+                    'grade': round(std_assignment.total, 2),
+                    'implementation': std_assignment.meta['no_practice'],
+                    'practice': std_assignment.meta['practices'],
+                    'weight': round(std_assignment.meta['weight'], 2),
+                }
+            else:
+                grades[student] = round(std_assignment.total, 2)
             std_assignment.to_latex(output_prefix=csvout.parent)
-        # if i > 2:
-        #     break
+            header, marks = std_assignment.summary()
+            all_marks.append(marks)
+    # write output in csv
+    if all_marks:
+        summary_file = '20250203_summary.csv'
+        with open(summary_file, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerows([header] + all_marks)
 
+        summary_df = pd.DataFrame(all_marks, columns=header)
+        from matplotlib import pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+        import numpy as np
+        with PdfPages(f"{summary_file.replace('csv', 'pdf')}") as pdf:
+            for i in range(1,len(summary_df.columns)-1, 10):
+                fig = plt.figure()
+                hists = summary_df.iloc[:,i:i+10].hist(figsize=(50,50))
+                fig.tight_layout()
+                pdf.savefig(dpi=400)
+                plt.close()
     # sort by grades
     if second_mark:
         assignment_max = config['meta']['marks']
-        grades_sorted = dict(sorted(grades.items(), key=lambda x: x[1]))
+        grades_sorted = dict(sorted(grades.items(), key=lambda x: x[1]['grade']))
         min2nd_mark = max(5, round(len(grades_sorted) * 0.1))
-        fix2nd_mark = len(list(filter(lambda x: needs_second_mark(x, total=assignment_max), grades_sorted.values())))
+        fix2nd_mark = len(list(filter(lambda x: needs_second_mark(x[1]['grade'], total=assignment_max), grades_sorted.items())))
         extra_2nd_mark = max(min2nd_mark - fix2nd_mark, 0)
         print(f"{min2nd_mark=}, {fix2nd_mark=}, {extra_2nd_mark=}")
 
         sample = [""]
         extra_2nd_mark = False
         if extra_2nd_mark:
-            sample = random.sample([x[0] for x in filter(lambda x: not needs_second_mark(x[1], total=assignment_max),
+            sample = random.sample([x[''] for x in filter(lambda x: not needs_second_mark(x[1], total=assignment_max),
                                                          grades_sorted.items())],
                                    extra_2nd_mark)
 
         with open(csvout, 'w', newline='') as f:
             writer = csv.writer(f)
-            columns = ["student_id", "grade", "2Nd grade", "2nd grade - maybe"]
+            columns = ["student_id", "grade", "implementation", "practice", "weight", "2Nd grade", "2nd grade - maybe"]
             if assignment_max != 100:
                 columns.insert(2, "total grade")
             writer.writerow(columns)
 
             def add_extra_columns(items):
-                items = list(items)
                 if assignment_max != 100:
-                    items.append(round(items[-1] * 100 / assignment_max, 2))
-                items.append("Yes" if needs_second_mark(items[1], total=assignment_max) else "")
-                items.append("Maybe" if items[0] in sample else "")
-                return tuple(items)
+                    items[1]['total grade'] = round(items[1][grade] * 100 / assignment_max, 2)
+                items[1]['2Nd grade'] = ("Yes" if needs_second_mark(items[1]['grade'], total=assignment_max) else "")
+                items[1]['2nd grade - maybe'] = ("Maybe" if items[1]['grade'] in sample else "")
+                return tuple([items[0]] + [items[1].get(x, "") for x in columns[1:]])
 
             writer.writerows(map(add_extra_columns,
                                  grades_sorted.items()))
@@ -425,8 +474,8 @@ def needs_second_mark(mark, total=100):
     Provides whether a particular submission is in the provided range that needs second marking
     """
     edge = total / 2.
-    limits = [ round(l * total / 100) for l in [59, 60, 69, 70, 55, 65, 85]]
-    return mark < edge or round(mark) in limits
+    limits = [ (l * total) // 100 for l in [59, 69, 55, 65, 85]]
+    return mark < edge or int(mark) in limits
 
 
 

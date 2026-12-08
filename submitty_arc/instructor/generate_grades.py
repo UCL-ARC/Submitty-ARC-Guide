@@ -114,6 +114,7 @@ def calculate_penalty(mark, timedelta, level7=True):
 
     """
     pass_mark = 50 if level7 else 40
+    return mark
     if timedelta <= datetime.timedelta(minutes=30):
         return mark
 
@@ -176,7 +177,7 @@ def runall(moodle_csv, marks_csv, due_date=None, outdir='.', group=False):
         original['Due date'] = due_date
     generated = pd.read_csv(marks_csv) #names=['id', 'mark', 'grade'])
 
-    moodle_column = 'Identifier'
+    moodle_column = 'Anonymous Identifier'
     if group:
         moodle_column = 'Group'
         replacement = {'wg': 'Working Group ', 'aud': 'Aud'}
@@ -192,7 +193,7 @@ def runall(moodle_csv, marks_csv, due_date=None, outdir='.', group=False):
     if group:
         original['Grade'] = original.apply(lambda row: grades.get(row[moodle_column]), axis=1)
     else:
-        original['Grade'] = original.apply(lambda row: grades.get(int(row['Identifier'].split()[1])), axis=1)
+        original['Grade'] = original.apply(lambda row: grades.get(int(row['Anonymous Identifier'].split()[1])), axis=1)
 
     no_penalty = Path(outdir) / f'{moodle_csv[:-4]}_nopenalty.csv'
     with_penalty = Path(outdir) / f'{moodle_csv[:-4]}_penalty.csv'
@@ -200,7 +201,7 @@ def runall(moodle_csv, marks_csv, due_date=None, outdir='.', group=False):
 
 
     def set_marks(row):
-        student_id = int(row['Identifier'].split()[1])
+        student_id = int(row['Anonymous Identifier'].split()[1])
         if student_id in grades:
             mark = grades.get(student_id)
         elif 'Group' in row.index:
