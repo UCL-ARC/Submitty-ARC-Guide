@@ -7,7 +7,7 @@ import grp
 import pwd
 import re
 
-from sqlalchemy import create_engine, Table, MetaData, bindparam, select, func
+from sqlalchemy import create_engine, Table, MetaData, bindparam, select, func, insert, update
 
 
 def change_permissions_recursively(directory, user='submitty_php', group='course_tas_www'):
@@ -70,6 +70,37 @@ def move_submission(student, submission_file, root, semester, course, g_id):
     submission_file.parent.rmdir()
     return version, submission_time
 
+def update_submission(student, submission_file, root, semester, course, g_id):
+
+    fullpath = Path(root) / semester / course / 'submissions' / g_id / student
+    if fullpath.exists():
+        try:
+            with open(fullpath / 'user_assignment_settings.json', 'r') as history_file:
+                history = json.load(history_file)
+        except FileNotFoundError:
+            # Use the blank history
+            pass
+    else:
+        raise ValueError("the submission can't be updated")
+
+    version = history['active_version']
+    fullpath /= str(version)
+    fullpath.mkdir(parents=True, exist_ok=True)
+
+    submission_file = Path(submission_file)
+    os.rename(submission_file, fullpath / submission_file.name)
+
+    # Set permissions submitty_php / mphy0021_tas_www
+    parent_path = Path(root) / semester / course / 'submissions'
+    try:
+        change_permissions_recursively(parent_path, group=f'{course}_tas_www')
+    except:
+        print(f'permissions not updated for student {student}\n try: chown -R submitty_php:{course}_tas_www {parent_path}')
+
+    submission_file.parent.rmdir()
+    return version
+
+
 def update_egd(student_dict, CONFIG_PATH=''):
 
     with open(os.path.join(CONFIG_PATH, 'database.json')) as open_file:
@@ -97,43 +128,46 @@ def update_egd(student_dict, CONFIG_PATH=''):
 
     engine = create_engine(conn_string)
     db = engine.connect()
-    metadata = MetaData(bind=db)
-    data_table = Table('electronic_gradeable_data', metadata, autoload=True)
-    query_type = data_table.insert()
+    metadata = MetaData()
+    data_table = Table('electronic_gradeable_data', metadata, autoload_with=engine)
+    query_type = insert(data_table)
     db.execute(query_type,
-               g_id=student_dict['gradeable_id'],
-               user_id=student_dict['user_id'],
-               g_version=student_dict['version'],
-               autograding_non_hidden_non_extra_credit=non_hidden_non_ec,
-               autograding_non_hidden_extra_credit=non_hidden_ec,
-               autograding_hidden_non_extra_credit=hidden_non_ec,
-               autograding_hidden_extra_credit=hidden_ec,
-               submission_time=student_dict['submission_time'][:22])
+               {
+               'g_id':student_dict['gradeable_id'],
+               'user_id':student_dict['user_id'],
+               'g_version':student_dict['version'],
+               'autograding_non_hidden_non_extra_credit':non_hidden_non_ec,
+               'autograding_non_hidden_extra_credit':non_hidden_ec,
+               'autograding_hidden_non_extra_credit':hidden_non_ec,
+               'autograding_hidden_extra_credit':hidden_ec,
+               'submission_time':student_dict['submission_time'][:22]
+               })
     db.close()
     engine.dispose()
 
     # Update eg_version:
     db = engine.connect()
-    metadata = MetaData(bind=db)
-    value_table = Table('electronic_gradeable_version', metadata, autoload=True)
-    query_type = value_table.insert()
+    metadata = MetaData()
+    value_table = Table('electronic_gradeable_version', metadata, autoload_with=engine)
+    query_type = insert(value_table)
     if student_dict['version'] != 1:
         # Query to know where we need to update
-            query_type = value_table\
-                .update(
-                    values=
-                    {
-                        value_table.c.active_version: bindparam("u_active_version")
-                    })\
-                .where(value_table.c.g_id == bindparam('u_g_id'))\
+            query_type = (update(value_table)
+                .values(
+                        active_version=bindparam("u_active_version")
+                )
+                .where(value_table.c.g_id == bindparam('u_g_id'))
                 .where(value_table.c.user_id == bindparam('u_user_id'))
+                )
             # we bind "u_g_id" (and others) as we cannot use "g_id" in the where clause for an
             # update. Passing this as an argument to db.execute doesn't cause any issue when we
             # use the insert query (that doesn't have u_g_id)
     db.execute(query_type,
-               g_id=student_dict['gradeable_id'], u_g_id=student_dict['gradeable_id'],
-               user_id=student_dict['user_id'], u_user_id=student_dict['user_id'],
-               active_version=student_dict['version'], u_active_version=student_dict['version'])
+               {
+               'g_id':student_dict['gradeable_id'], 'u_g_id':student_dict['gradeable_id'],
+               'user_id':student_dict['user_id'], 'u_user_id':student_dict['user_id'],
+               'active_version':student_dict['version'], 'u_active_version':student_dict['version']
+               })
     db.close()
     engine.dispose()
 
@@ -169,6 +203,7 @@ def runit():
     parser.add_argument('gradeable_id', help='gradeable id for this assignment')
     parser.add_argument('--directory', '-d', default='.', help='relative or absolute directory with all the submissions')
     parser.add_argument('--fileext', '-e', default='.tar.gz', help='Uses the given file extension to find the files to use')
+    parser.add_argument('--update', '-u', action="store_true", help='Does not create a new submission but update previous ones')
     args = parser.parse_args()
 
     settings = {'root': '/var/local/submitty/courses/',
@@ -203,15 +238,21 @@ def runit():
                           'submission_time': ''}
 
         # Move file to submissions
-        version, sub_time = move_submission(student, submission_file, **settings)
-        student_detail['version'] = version
-        student_detail['submission_time'] = sub_time
+        if args.update:
+            version = update_submission(student, submission_file, **settings)
+        else:
+            version, sub_time = move_submission(student, submission_file, **settings)
+            student_detail['version'] = version
+            student_detail['submission_time'] = sub_time
+    
+            # Update database
+            update_egd(student_detail, CONFIG_PATH=CONFIG_PATH)
+    
+            # Add file for queuing
+            add_to_queue(student_detail)
+    if args.update:
+        print("Run the regrade script")
 
-        # Update database
-        update_egd(student_detail, CONFIG_PATH=CONFIG_PATH)
-
-        # Add file for queuing
-        add_to_queue(student_detail)
 
 if __name__ == "__main__":
     runit()
