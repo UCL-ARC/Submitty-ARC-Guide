@@ -10,11 +10,26 @@ import sys
 from argparse import ArgumentParser
 from pathlib import Path
 
-from sqlalchemy import and_
+from sqlalchemy import MetaData, Table, and_, bindparam, create_engine
 import yaml
 
 sys.path.append('/usr/local/submitty/sbin/') # To be able to use what submitty has already
 import adduser
+
+
+def connect_db():
+    """Connects to the submitty database using the configuration loaded by
+    submitty's adduser module.
+    """
+    conn_str = adduser.db_utils.generate_connect_string(
+        adduser.DATABASE_HOST,
+        adduser.DATABASE_PORT,
+        "submitty",
+        adduser.DATABASE_USER,
+        adduser.DATABASE_PASS,
+    )
+    engine = create_engine(conn_str)
+    return engine, engine.connect()
 
 def read_config_yaml(config_file):
     with open(config_file, 'r') as cf:
@@ -178,10 +193,13 @@ def add_submitty_users(users):
     """
     user is a dictionary with: firstname, lastaname, email and passwd
     """
-    engine, connection = adduser.connect_db()
+    engine, connection = connect_db()
+    metadata = MetaData()
+    users_table = Table('users', metadata, autoload_with=engine)
+    select = users_table.select().where(users_table.c.user_id == bindparam('user_id'))
 
     for user, properties in users.items():
-        users_table, user_res = adduser.get_user(user, engine, connection)
+        user_res = connection.execute(select, {'user_id': user}).fetchone()
         if user_res is not None:
             logging.info(f"👤☑ {user} already exists in submitty.")
         else:
@@ -195,8 +213,11 @@ def add_submitty_users(users):
                 'user_password': adduser.get_php_db_password(properties['password']),
             }
             query = users_table.insert()
-            connection.execute(query, **update)
+            connection.execute(query, update)
+            connection.commit()
             logging.info(f"👤✅ {user} added to submitty.")
+
+    connection.close()
 
 
 def add_submitty_instructor_course(course, instructor, semester):
@@ -214,65 +235,71 @@ def add_submitty_instructor_course(course, instructor, semester):
     logging.info(f"👨‍🏫➡📚✅ {instructor} added to {semester:02d}:{course}.")
 
 def add_submitty_TA_course(course, ta, term):
-    engine, connection = adduser.connect_db()
+    engine, connection = connect_db()
     term = f"{term}"
 
-    metadata = adduser.MetaData(bind=engine)
-    users_table = adduser.Table('users', metadata, autoload=True)
-    select = users_table.select().where(users_table.c.user_id == adduser.bindparam('user_id'))
-    user = connection.execute(select, user_id=ta).fetchone()
+    metadata = MetaData()
+    users_table = Table('users', metadata, autoload_with=engine)
+    select = users_table.select().where(users_table.c.user_id == bindparam('user_id'))
+    user = connection.execute(select, {'user_id': ta}).fetchone()
     if user is None:
         logging.warning(f"👨‍🏫❌📚 {ta} couldn't be added to {term}:{course} because it doesn't exist.")
+        connection.close()
         return False
 
-    courses_table = adduser.Table('courses', metadata, autoload=True)
+    courses_table = Table('courses', metadata, autoload_with=engine)
     registration_section = "section1"
     if registration_section and not registration_section.isdigit():
         registration_section = None
     select = courses_table.select().where(and_(
-        courses_table.c.term == adduser.bindparam('term'),
-        courses_table.c.course == adduser.bindparam('course')
+        courses_table.c.term == bindparam('term'),
+        courses_table.c.course == bindparam('course')
     ))
-    row = connection.execute(select, term=term, course=course).fetchone()
+    row = connection.execute(select, {'term': term, 'course': course}).fetchone()
     # course does not exist, so just skip this argument
     if row is None:
         logging.warning(f"❌📚 {term}:{course} doesn't exist.")
+        connection.close()
         return False
 
-    courses_u_table = adduser.Table('courses_users', metadata, autoload=True)
+    courses_u_table = Table('courses_users', metadata, autoload_with=engine)
     select = courses_u_table.select().where(and_(
         and_(
-            courses_u_table.c.term == adduser.bindparam('term'),
-            courses_u_table.c.course == adduser.bindparam('course')
+            courses_u_table.c.term == bindparam('term'),
+            courses_u_table.c.course == bindparam('course')
         ),
-        courses_u_table.c.user_id == adduser.bindparam('user_id')
+        courses_u_table.c.user_id == bindparam('user_id')
     ))
     row = connection.execute(
         select,
-        term=term,
-        course=course,
-        user_id=ta
+        {'term': term, 'course': course, 'user_id': ta}
     ).fetchone()
     # does this user have a row in courses_users for this term and course?
     if row is None:
         query = courses_u_table.insert()
         connection.execute(
             query,
-            user_id=ta,
-            term=term,
-            course=course,
-            user_group=2,
-            registration_section=registration_section,  #  NOTE: This set everyone in the first section
+            {
+                'user_id': ta,
+                'term': term,
+                'course': course,
+                'user_group': 2,
+                'registration_section': registration_section,  #  NOTE: This set everyone in the first section
+            }
         )
     else:
-        query = courses_u_table.update(values={
-            courses_u_table.c.registration_section: adduser.bindparam('registration_section')
-        }).where(courses_u_table.c.user_id == adduser.bindparam('b_user_id'))
+        query = courses_u_table.update().values({
+            courses_u_table.c.registration_section: bindparam('registration_section')
+        }).where(courses_u_table.c.user_id == bindparam('b_user_id'))
         connection.execute(
             query,
-            b_user_id=ta,
-            registration_section=registration_section,  #  NOTE: This set everyone in the first section
+            {
+                'b_user_id': ta,
+                'registration_section': registration_section,  #  NOTE: This set everyone in the first section
+            }
         )
+    connection.commit()
+    connection.close()
 
     logging.info(f"👨‍🏫➡📚✅ {ta} added to {term}:{course}.")
 
